@@ -1,14 +1,14 @@
-//! Cards: the schedule for tracked houses (24 h bars for today / tomorrow) and the party frog
-//! for "no schedule".
+//! Cards: shadcn/ui Zinc dark style — #09090b canvas, #27272a 1px borders,
+//! dot-indicator badges, minute-accurate 24h bars, and matching "no schedule" card.
 
 use crate::loe::{DaySchedule, Schedules, Window};
 use crate::state::House;
 use crate::text::Text;
 use chrono::NaiveDate;
-use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{Color, FillRule, Mask, Paint, PathBuilder, Pixmap, Rect, Transform};
 
 const W: u32 = 1400;
-const PAD: f32 = 48.0;
+const PAD: f32 = 52.0;
 
 fn paint(r: u8, g: u8, b: u8, a: u8) -> Paint<'static> {
     let mut p = Paint::default();
@@ -18,12 +18,21 @@ fn paint(r: u8, g: u8, b: u8, a: u8) -> Paint<'static> {
 }
 
 fn rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, p: &Paint) {
-    if let Some(r) = Rect::from_xywh(x, y, w.max(0.5), h.max(0.5)) {
-        pm.fill_rect(r, p, Transform::identity(), None);
+    if w > 0.0 && h > 0.0 {
+        if let Some(r) = Rect::from_xywh(x, y, w, h) {
+            pm.fill_rect(r, p, Transform::identity(), None);
+        }
     }
 }
 
 fn round_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, p: &Paint) {
+    if let Some(path) = round_rect_path(x, y, w, h, r) {
+        pm.fill_path(&path, p, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+fn round_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    let r = r.min(w / 2.0).min(h / 2.0);
     let mut pb = PathBuilder::new();
     pb.move_to(x + r, y);
     pb.line_to(x + w - r, y);
@@ -35,8 +44,12 @@ fn round_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, p: &Paint
     pb.line_to(x, y + r);
     pb.quad_to(x, y, x + r, y);
     pb.close();
-    if let Some(path) = pb.finish() {
-        pm.fill_path(&path, p, FillRule::Winding, Transform::identity(), None);
+    pb.finish()
+}
+
+fn circle(pm: &mut Pixmap, x: f32, y: f32, r: f32, p: &Paint) {
+    if let Some(c) = PathBuilder::from_circle(x, y, r) {
+        pm.fill_path(&c, p, FillRule::Winding, Transform::identity(), None);
     }
 }
 
@@ -44,21 +57,70 @@ pub fn hm(m: u32) -> String {
     format!("{:02}:{:02}", m / 60, m % 60)
 }
 
-pub fn windows_text(w: &[Window]) -> String {
-    if w.is_empty() {
+fn merge_windows(w: &[Window]) -> Vec<Window> {
+    let mut merged: Vec<Window> = Vec::new();
+    for &(a, b) in w {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    merged
+}
+
+fn total_off_str(w: &[Window]) -> String {
+    let mins: u32 = merge_windows(w).iter().map(|&(a, b)| b.saturating_sub(a)).sum();
+    if mins == 0 {
+        return "0 год".into();
+    }
+    let (h, m) = (mins / 60, mins % 60);
+    if m == 0 {
+        format!("-{h} год")
+    } else if h == 0 {
+        format!("-{m} хв")
+    } else {
+        format!("-{h}г {m:02}хв")
+    }
+}
+
+fn windows_short(w: &[Window]) -> String {
+    let merged = merge_windows(w);
+    if merged.is_empty() {
         return "світло є весь день".into();
     }
-    let parts: Vec<String> = w.iter().map(|&(a, b)| format!("{}–{}", hm(a), hm(b))).collect();
-    format!("немає світла {}", parts.join(", "))
+    merged.iter().map(|&(a, b)| format!("{}–{}", hm(a), hm(b))).collect::<Vec<_>>().join(", ")
 }
 
 fn day_label(d: &DaySchedule, today: NaiveDate) -> String {
     match d.date {
-        Some(x) if x == today => format!("Сьогодні {}", x.format("%d.%m")),
-        Some(x) if Some(x) == today.succ_opt() => format!("Завтра {}", x.format("%d.%m")),
+        Some(x) if x == today => format!("Сьогодні · {}", x.format("%d.%m")),
+        Some(x) if Some(x) == today.succ_opt() => format!("Завтра · {}", x.format("%d.%m")),
         Some(x) => x.format("%d.%m").to_string(),
         None => "Графік".into(),
     }
+}
+
+/// Live status badge (shadcn/ui outline-dot style): (label, dot_rgb, border_rgb, bg_rgb, text_rgb).
+fn status_pill(
+    s: &Schedules,
+    group: &str,
+    today: NaiveDate,
+    now_min: u32,
+) -> (String, (u8, u8, u8), (u8, u8, u8), (u8, u8, u8), (u8, u8, u8)) {
+    let Some(d) = s.today.as_ref().filter(|d| d.date.map_or(true, |x| x == today)) else {
+        return ("Дані застарілі".into(), (161, 161, 170), (39, 39, 42), (24, 24, 27), (161, 161, 170));
+    };
+    let Some(w) = d.groups.get(group) else {
+        return ("Немає в графіку".into(), (161, 161, 170), (39, 39, 42), (24, 24, 27), (161, 161, 170));
+    };
+    let merged = merge_windows(w);
+    if let Some(&(_, b)) = merged.iter().find(|&&(a, b)| a <= now_min && now_min < b) {
+        return (format!("Немає світла · до {}", hm(b)), (239, 68, 68), (127, 29, 29), (42, 14, 18), (254, 202, 202));
+    }
+    if let Some(&(a, _)) = merged.iter().find(|&&(a, _)| a > now_min) {
+        return (format!("Світло є · вимкн. о {}", hm(a)), (34, 197, 94), (39, 39, 42), (24, 24, 27), (250, 250, 250));
+    }
+    ("Світло є весь день".into(), (34, 197, 94), (39, 39, 42), (24, 24, 27), (250, 250, 250))
 }
 
 pub struct Renderer {
@@ -66,236 +128,247 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    /// One block per (house, group): name, then a 24 h bar per published day.
-    pub fn schedule(&self, s: &Schedules, houses: &[House], today: NaiveDate, now_hour: u32, now_label: &str) -> Vec<u8> {
+    /// One card per (house, group): header + live status pill, then minute-accurate 24h bars.
+    pub fn schedule(&self, s: &Schedules, houses: &[House], today: NaiveDate, now_min: u32, now_label: &str) -> Vec<u8> {
         let rows: Vec<(&House, &String)> = houses.iter().flat_map(|h| h.groups.iter().map(move |g| (h, g))).collect();
         let days: Vec<&DaySchedule> = s.days().collect();
-        let header = 190.0;
-        let block = 106.0 + days.len() as f32 * 132.0;
-        let empty_h = if rows.is_empty() { 200.0 } else { 0.0 };
-        let footer = 90.0;
-        let h = (header + rows.len() as f32 * block + empty_h + footer).max(W as f32 * 0.62) as u32;
+        let header_h = 156.0;
+        let day_h = 136.0;
+        let card_top = 84.0;
+        let card_gap = 24.0;
+        let empty_h = if rows.is_empty() { 220.0 } else { 0.0 };
+        let footer_h = 76.0;
+        let blocks_h: f32 = rows.len() as f32 * (card_top + days.len() as f32 * day_h + 18.0 + card_gap);
+        let h = (header_h + blocks_h + empty_h + footer_h).max(520.0) as u32;
+
         let mut pm = Pixmap::new(W, h).expect("pixmap");
+        // --background: #09090b
         pm.fill(Color::from_rgba8(9, 9, 11, 255));
 
         // Header.
-        rect(&mut pm, 0.0, header - 21.0, W as f32, 1.0, &paint(39, 39, 42, 255));
-        self.text.draw(&mut pm, "Графік відключень світла", PAD, 86.0, 64.0, (250, 250, 250, 255));
+        self.text.draw_bold(&mut pm, "Графік відключень", PAD, 74.0, 48.0, (250, 250, 250, 255));
         let sub = match s.as_of() {
             Some(a) => format!("Львівобленерго · станом на {a}"),
             None => "Львівобленерго".into(),
         };
-        self.text.draw(&mut pm, &sub, PAD, 140.0, 36.0, (161, 161, 170, 255));
+        self.text.draw(&mut pm, &sub, PAD, 114.0, 26.0, (161, 161, 170, 255));
 
-        let mut y = header + 10.0;
+        // Top-right outline badge (--border #27272a, --card #09090b).
+        let badge = format!("Оновлено {now_label}");
+        let bw = self.text.width(&badge, 22.0) + 28.0;
+        let bx = W as f32 - PAD - bw;
+        round_rect(&mut pm, bx, 40.0, bw, 38.0, 8.0, &paint(39, 39, 42, 255));
+        round_rect(&mut pm, bx + 1.0, 41.0, bw - 2.0, 36.0, 7.0, &paint(24, 24, 27, 255));
+        self.text.draw(&mut pm, &badge, bx + 14.0, 66.0, 22.0, (161, 161, 170, 255));
+
+        // --border separator
+        rect(&mut pm, PAD, header_h - 14.0, W as f32 - 2.0 * PAD, 1.0, &paint(39, 39, 42, 255));
+
+        let mut y = header_h + 12.0;
         if rows.is_empty() {
-            self.text.draw(&mut pm, "Адрес ще немає.", PAD, y + 60.0, 40.0, (250, 250, 250, 255));
-            self.text.draw(&mut pm, "Натисни «Слідкувати за адресою» під картинкою", PAD, y + 120.0, 40.0, (161, 161, 170, 255));
+            round_rect(&mut pm, PAD, y, W as f32 - 2.0 * PAD, 180.0, 12.0, &paint(39, 39, 42, 255));
+            round_rect(&mut pm, PAD + 1.0, y + 1.0, W as f32 - 2.0 * PAD - 2.0, 178.0, 11.0, &paint(15, 15, 18, 255));
+            self.text.draw_bold(&mut pm, "Адрес ще немає", PAD + 32.0, y + 74.0, 36.0, (250, 250, 250, 255));
+            self.text.draw(&mut pm, "Натисни «Додати адресу» під карткою, щоб бачити свій графік", PAD + 32.0, y + 124.0, 26.0, (161, 161, 170, 255));
             y += empty_h;
         }
-        let bar_x = PAD;
-        let bar_w = W as f32 - 2.0 * PAD;
+
+        let card_x = PAD;
+        let card_w = W as f32 - 2.0 * PAD;
+        let inner_pad = 30.0;
+        let bar_x = card_x + inner_pad;
+        let bar_w = card_w - 2.0 * inner_pad;
+        let now_hour = now_min / 60;
+
         for (house, group) in rows {
-            let multi = house.groups.len() > 1;
-            let title = if multi {
-                format!("{} · група {} (одна з {})", house.name, group, house.groups.len())
+            let card_h = card_top + days.len() as f32 * day_h + 18.0;
+            // shadcn Card: 1px #27272a border, #121215 surface, 12px radius.
+            round_rect(&mut pm, card_x, y, card_w, card_h, 12.0, &paint(39, 39, 42, 255));
+            round_rect(&mut pm, card_x + 1.0, y + 1.0, card_w - 2.0, card_h - 2.0, 11.0, &paint(16, 16, 20, 255));
+
+            // Card title.
+            let title = if house.groups.len() > 1 {
+                format!("{} · група {} (1 з {})", house.name, group, house.groups.len())
             } else if house.name.contains(group.as_str()) {
                 house.name.clone()
             } else {
                 format!("{} · група {}", house.name, group)
             };
-            let card_h = 82.0 + days.len() as f32 * 132.0 + 4.0;
-            round_rect(&mut pm, PAD - 24.0, y + 4.0, bar_w + 48.0, card_h, 14.0, &paint(39, 39, 42, 255));
-            round_rect(&mut pm, PAD - 22.0, y + 6.0, bar_w + 44.0, card_h - 4.0, 12.0, &paint(17, 17, 19, 255));
-            self.text.draw(&mut pm, &title, PAD, y + 56.0, 44.0, (250, 250, 250, 255));
-            y += 82.0;
+            self.text.draw_bold(&mut pm, &title, bar_x, y + 52.0, 36.0, (250, 250, 250, 255));
+
+            // Right-aligned shadcn Badge with status dot.
+            let (pill_txt, dot_c, bd_c, bg_c, fg_c) = status_pill(s, group, today, now_min);
+            let pw = self.text.width(&pill_txt, 22.0) + 46.0;
+            let px = card_x + card_w - inner_pad - pw;
+            let py = y + 22.0;
+            round_rect(&mut pm, px, py, pw, 36.0, 99.0, &paint(bd_c.0, bd_c.1, bd_c.2, 255));
+            round_rect(&mut pm, px + 1.0, py + 1.0, pw - 2.0, 34.0, 99.0, &paint(bg_c.0, bg_c.1, bg_c.2, 255));
+            circle(&mut pm, px + 18.0, py + 18.0, 5.0, &paint(dot_c.0, dot_c.1, dot_c.2, 255));
+            self.text.draw(&mut pm, &pill_txt, px + 32.0, py + 25.0, 22.0, (fg_c.0, fg_c.1, fg_c.2, 255));
+
+            let mut dy = y + card_top;
             for d in &days {
-                let wins = d.groups.get(group.as_str()).cloned();
+                let is_today = d.date.map_or(false, |x| x == today);
+                let wins = d.groups.get(group.as_str());
                 let label = day_label(d, today);
-                self.text.draw(&mut pm, &label, PAD, y + 30.0, 30.0, (161, 161, 170, 255));
-                let (desc, col) = match &wins {
-                    None => ("групи немає в графіку".to_string(), (161, 161, 170, 255)),
-                    Some(w) if w.is_empty() => (windows_text(w), (74, 222, 128, 255)),
-                    Some(w) => (windows_text(w), (248, 113, 113, 255)),
+                self.text.draw_bold(&mut pm, &label, bar_x, dy + 24.0, 25.0, (228, 228, 231, 255));
+
+                // Right-aligned summary: hours off + exact intervals.
+                let (summary, sum_col) = match wins {
+                    None => ("групи немає в графіку".into(), (161, 161, 170, 255)),
+                    Some(w) if w.is_empty() => ("світло є весь день".into(), (74, 222, 128, 255)),
+                    Some(w) => (format!("{} · {}", total_off_str(w), windows_short(w)), (248, 113, 113, 255)),
                 };
-                let lw = self.text.width(&label, 30.0);
-                self.text.draw(&mut pm, &format!("  {desc}"), PAD + lw, y + 30.0, 30.0, col);
-                // One square per hour: green = power, red = off all hour, orange = off part of it,
-                // grey = group not in the schedule.
-                let by = y + 46.0;
-                let gap = 4.0;
-                let cell = (bar_w + gap) / 24.0;
-                let bh = 46.0;
-                for hour in 0..24u32 {
-                    let (h0, h1) = (hour * 60, hour * 60 + 60);
-                    let col = match wins.as_deref() {
-                        None => paint(39, 39, 42, 255),
+                let max_sum_w = bar_w - self.text.width_bold(&label, 25.0) - 24.0;
+                let mut draw_sum = summary;
+                if self.text.width(&draw_sum, 23.0) > max_sum_w {
+                    while draw_sum.chars().count() > 10 && self.text.width(&format!("{draw_sum}…"), 23.0) > max_sum_w {
+                        draw_sum.pop();
+                    }
+                    draw_sum.push('…');
+                }
+                let sw = self.text.width(&draw_sum, 23.0);
+                self.text.draw(&mut pm, &draw_sum, bar_x + bar_w - sw, dy + 24.0, 23.0, sum_col);
+
+                // Minute-accurate 24h timeline bar (8px radius, #27272a subtle frame).
+                let by = dy + 40.0;
+                let bh = 42.0;
+                if let Some(mask_path) = round_rect_path(bar_x, by, bar_w, bh, 8.0) {
+                    let mut mask = Mask::new(W, h).expect("mask");
+                    mask.fill_path(&mask_path, FillRule::Winding, true, Transform::identity());
+
+                    match wins {
+                        None => {
+                            pm.fill_rect(Rect::from_xywh(bar_x, by, bar_w, bh).unwrap(), &paint(39, 39, 42, 255), Transform::identity(), Some(&mask));
+                        }
                         Some(w) => {
-                            let off: u32 = w.iter().map(|&(a, b)| b.min(h1).saturating_sub(a.max(h0))).sum();
-                            match off {
-                                0 => paint(34, 197, 94, 255),
-                                60.. => paint(239, 68, 68, 255),
-                                _ => paint(245, 158, 11, 255),
+                            // Base: power ON (emerald-500).
+                            pm.fill_rect(Rect::from_xywh(bar_x, by, bar_w, bh).unwrap(), &paint(34, 197, 94, 215), Transform::identity(), Some(&mask));
+                            // Outage segments: red-500.
+                            for &(a, b) in w {
+                                let x0 = bar_x + (a.min(1440) as f32 / 1440.0) * bar_w;
+                                let x1 = bar_x + (b.min(1440) as f32 / 1440.0) * bar_w;
+                                if x1 > x0 {
+                                    pm.fill_rect(
+                                        Rect::from_xywh(x0, by, x1 - x0, bh).unwrap(),
+                                        &paint(239, 68, 68, 240),
+                                        Transform::identity(),
+                                        Some(&mask),
+                                    );
+                                }
+                            }
+                            // Dim elapsed time on today's bar.
+                            if is_today && now_min > 0 {
+                                let nw = ((now_min.min(1440) as f32) / 1440.0) * bar_w;
+                                pm.fill_rect(
+                                    Rect::from_xywh(bar_x, by, nw, bh).unwrap(),
+                                    &paint(9, 9, 11, 135),
+                                    Transform::identity(),
+                                    Some(&mask),
+                                );
                             }
                         }
-                    };
-                    let x = bar_x + cell * hour as f32;
-                    round_rect(&mut pm, x, by, cell - gap, bh, 6.0, &col);
-                }
-                // "Now" arrow above the current hour, today's row only.
-                if d.date.map_or(false, |x| x == today) {
-                    let cx = bar_x + cell * now_hour as f32 + (cell - gap) / 2.0;
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(cx - 9.0, by - 13.0);
-                    pb.line_to(cx + 9.0, by - 13.0);
-                    pb.line_to(cx, by - 2.0);
-                    pb.close();
-                    if let Some(path) = pb.finish() {
-                        pm.fill_path(&path, &paint(250, 250, 250, 255), FillRule::Winding, Transform::identity(), None);
+                    }
+
+                    // Hour grid lines inside the bar.
+                    for hour in 1..24u32 {
+                        let hx = bar_x + (hour as f32 / 24.0) * bar_w;
+                        let alpha = if hour % 6 == 0 { 110 } else { 45 };
+                        pm.fill_rect(
+                            Rect::from_xywh(hx - 0.5, by, 1.0, bh).unwrap(),
+                            &paint(9, 9, 11, alpha),
+                            Transform::identity(),
+                            Some(&mask),
+                        );
                     }
                 }
-                for hour in 0..24 {
-                    let t = format!("{hour:02}");
-                    let tw = self.text.width(&t, 22.0);
-                    let x = bar_x + cell * hour as f32 + (cell - gap - tw) / 2.0;
-                    self.text.draw(&mut pm, &t, x, by + bh + 30.0, 22.0, (161, 161, 170, 255));
+
+                // "Now" vertical cursor on today's row.
+                if is_today {
+                    let nx = bar_x + (now_min.min(1440) as f32 / 1440.0) * bar_w;
+                    round_rect(&mut pm, nx - 1.5, by - 4.0, 3.0, bh + 8.0, 1.5, &paint(250, 250, 250, 255));
+                    circle(&mut pm, nx, by - 6.0, 4.0, &paint(250, 250, 250, 255));
                 }
-                y += 132.0;
+
+                // Hour labels 00..23 underneath.
+                let cell = bar_w / 24.0;
+                for hour in 0..24u32 {
+                    let t = format!("{hour:02}");
+                    let is_cur = is_today && hour == now_hour;
+                    if is_cur {
+                        let tw = self.text.width_bold(&t, 20.0);
+                        let lx = bar_x + cell * hour as f32 + (cell - tw) / 2.0;
+                        self.text.draw_bold(&mut pm, &t, lx, by + bh + 26.0, 20.0, (250, 250, 250, 255));
+                    } else {
+                        let tw = self.text.width(&t, 20.0);
+                        let lx = bar_x + cell * hour as f32 + (cell - tw) / 2.0;
+                        self.text.draw(&mut pm, &t, lx, by + bh + 26.0, 20.0, (161, 161, 170, 255));
+                    }
+                }
+
+                dy += day_h;
             }
-            y += 24.0;
+            y += card_h + card_gap;
         }
-        let foot = format!("Оновлено {now_label} · джерело poweron.loe.lviv.ua");
-        self.text.draw(&mut pm, &foot, PAD, h as f32 - 36.0, 26.0, (113, 113, 122, 255));
+
+        // Footer legend + source.
+        let fy = h as f32 - 30.0;
+        round_rect(&mut pm, PAD, fy - 15.0, 16.0, 16.0, 4.0, &paint(34, 197, 94, 215));
+        self.text.draw(&mut pm, "Світло є", PAD + 24.0, fy, 22.0, (161, 161, 170, 255));
+        round_rect(&mut pm, PAD + 140.0, fy - 15.0, 16.0, 16.0, 4.0, &paint(239, 68, 68, 240));
+        self.text.draw(&mut pm, "Відключення", PAD + 164.0, fy, 22.0, (161, 161, 170, 255));
+
+        let src = "poweron.loe.lviv.ua";
+        let sw = self.text.width(src, 22.0);
+        self.text.draw(&mut pm, src, W as f32 - PAD - sw, fy, 22.0, (113, 113, 122, 255));
+
         pm.encode_png().expect("png")
     }
 
-    /// "No schedule" card: a celebrating frog with a party hat and confetti.
-    pub fn frog(&self, now_label: &str) -> Vec<u8> {
-        let (w, h) = (1200u32, 1200u32);
+    /// Clean "no schedule" card in shadcn/ui Zinc dark style.
+    pub fn no_schedule(&self, now_label: &str) -> Vec<u8> {
+        let (w, h) = (1200u32, 680u32);
         let mut pm = Pixmap::new(w, h).expect("pixmap");
-        pm.fill(Color::from_rgba8(255, 236, 160, 255));
-        let id = Transform::identity();
-        // Sun rays.
-        for i in 0..16 {
-            let a = i as f32 * std::f32::consts::PI / 8.0;
-            let mut pb = PathBuilder::new();
-            pb.move_to(600.0, 640.0);
-            pb.line_to(600.0 + 1200.0 * (a - 0.09).cos(), 640.0 + 1200.0 * (a - 0.09).sin());
-            pb.line_to(600.0 + 1200.0 * (a + 0.09).cos(), 640.0 + 1200.0 * (a + 0.09).sin());
-            pb.close();
-            if let Some(p) = pb.finish() {
-                pm.fill_path(&p, &paint(255, 214, 90, 255), FillRule::Winding, id, None);
-            }
-        }
-        // Confetti (deterministic pseudo-random).
-        let colors = [(230, 57, 70), (52, 152, 219), (46, 204, 113), (155, 89, 182), (255, 140, 0), (241, 196, 15)];
-        let mut seed: u32 = 7;
-        let mut rnd = || {
-            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            (seed >> 8) as f32 / 16_777_216.0
-        };
-        for i in 0..90 {
-            let (x, y) = (rnd() * w as f32, rnd() * h as f32 * 0.95);
-            let (r, g, b) = colors[i % colors.len()];
-            let tr = Transform::from_rotate(rnd() * 180.0).post_translate(x, y);
-            if let Some(r_) = Rect::from_xywh(-9.0, -4.0, 18.0, 8.0) {
-                pm.fill_rect(r_, &paint(r, g, b, 255), tr, None);
-            }
-        }
-        let green = paint(84, 186, 72, 255);
-        let dark = paint(38, 110, 40, 255);
-        let circle = |pm: &mut Pixmap, x: f32, y: f32, r: f32, p: &Paint| {
-            if let Some(c) = PathBuilder::from_circle(x, y, r) {
-                pm.fill_path(&c, p, FillRule::Winding, Transform::identity(), None);
-            }
-        };
-        let oval = |pm: &mut Pixmap, x: f32, y: f32, rx: f32, ry: f32, p: &Paint| {
-            if let Some(r) = Rect::from_xywh(x - rx, y - ry, 2.0 * rx, 2.0 * ry) {
-                if let Some(path) = PathBuilder::from_oval(r) {
-                    pm.fill_path(&path, p, FillRule::Winding, Transform::identity(), None);
-                }
-            }
-        };
-        // Raised arms (behind the body).
-        let arm = |pm: &mut Pixmap, sx: f32| {
-            let mut pb = PathBuilder::new();
-            pb.move_to(600.0 + sx * 190.0, 780.0);
-            pb.quad_to(600.0 + sx * 330.0, 700.0, 600.0 + sx * 360.0, 520.0);
-            let s = Stroke { width: 46.0, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
-            if let Some(p) = pb.finish() {
-                pm.stroke_path(&p, &paint(84, 186, 72, 255), &s, Transform::identity(), None);
-            }
-        };
-        arm(&mut pm, -1.0);
-        arm(&mut pm, 1.0);
-        for sx in [-1.0f32, 1.0] {
-            for k in 0..3 {
-                let a = -1.9 + k as f32 * 0.45;
-                circle(&mut pm, 600.0 + sx * 360.0 + sx * 34.0 * a.cos(), 520.0 + 34.0 * a.sin(), 16.0, &green);
-            }
-        }
-        // Body, belly, head.
-        oval(&mut pm, 600.0, 860.0, 250.0, 200.0, &dark);
-        oval(&mut pm, 600.0, 850.0, 240.0, 190.0, &green);
-        oval(&mut pm, 600.0, 900.0, 150.0, 120.0, &paint(196, 236, 160, 255));
-        oval(&mut pm, 600.0, 640.0, 270.0, 175.0, &dark);
-        oval(&mut pm, 600.0, 630.0, 262.0, 168.0, &green);
-        // Eyes.
-        for sx in [-1.0f32, 1.0] {
-            let ex = 600.0 + sx * 135.0;
-            circle(&mut pm, ex, 500.0, 92.0, &dark);
-            circle(&mut pm, ex, 495.0, 86.0, &green);
-            circle(&mut pm, ex, 495.0, 60.0, &paint(255, 255, 255, 255));
-            circle(&mut pm, ex + sx * 8.0, 500.0, 32.0, &paint(25, 25, 25, 255));
-            circle(&mut pm, ex + sx * 8.0 + 11.0, 488.0, 11.0, &paint(255, 255, 255, 255));
-        }
-        // Cheeks + big open smile.
-        oval(&mut pm, 430.0, 680.0, 44.0, 26.0, &paint(255, 130, 150, 200));
-        oval(&mut pm, 770.0, 680.0, 44.0, 26.0, &paint(255, 130, 150, 200));
+        pm.fill(Color::from_rgba8(9, 9, 11, 255));
+
+        // shadcn Card: 1px #27272a border, #101014 surface, 16px radius.
+        round_rect(&mut pm, 48.0, 48.0, w as f32 - 96.0, h as f32 - 96.0, 16.0, &paint(39, 39, 42, 255));
+        round_rect(&mut pm, 49.0, 49.0, w as f32 - 98.0, h as f32 - 98.0, 15.0, &paint(16, 16, 20, 255));
+
+        // Icon badge: subtle zinc circle with 1px #27272a border and emerald bolt.
+        let cx = w as f32 / 2.0;
+        let cy = 224.0;
+        circle(&mut pm, cx, cy, 56.0, &paint(39, 39, 42, 255));
+        circle(&mut pm, cx, cy, 55.0, &paint(24, 24, 27, 255));
+
         let mut pb = PathBuilder::new();
-        pb.move_to(470.0, 650.0);
-        pb.quad_to(600.0, 820.0, 730.0, 650.0);
-        pb.quad_to(600.0, 700.0, 470.0, 650.0);
+        pb.move_to(cx + 6.0, cy - 26.0);
+        pb.line_to(cx - 15.0, cy + 4.0);
+        pb.line_to(cx + 2.0, cy + 4.0);
+        pb.line_to(cx - 6.0, cy + 26.0);
+        pb.line_to(cx + 15.0, cy - 4.0);
+        pb.line_to(cx - 2.0, cy - 4.0);
         pb.close();
-        if let Some(p) = pb.finish() {
-            pm.fill_path(&p, &paint(120, 30, 40, 255), FillRule::Winding, id, None);
+        if let Some(bolt) = pb.finish() {
+            pm.fill_path(&bolt, &paint(34, 197, 94, 255), FillRule::Winding, Transform::identity(), None);
         }
-        oval(&mut pm, 600.0, 735.0, 55.0, 26.0, &paint(255, 110, 130, 255));
-        // Party hat with stripes and a pompom.
-        let mut pb = PathBuilder::new();
-        pb.move_to(520.0, 470.0);
-        pb.line_to(690.0, 470.0);
-        pb.line_to(640.0, 230.0);
-        pb.close();
-        if let Some(p) = pb.finish() {
-            let hat_t = Transform::from_rotate_at(12.0, 605.0, 470.0);
-            pm.fill_path(&p, &paint(155, 89, 182, 255), FillRule::Winding, hat_t, None);
-            for k in 0..3 {
-                let yy = 420.0 - k as f32 * 70.0;
-                let half = 85.0 * (yy - 230.0) / 240.0;
-                let cx = 605.0 + 35.0 * (470.0 - yy) / 240.0;
-                if let Some(r) = Rect::from_xywh(cx - half, yy - 12.0, 2.0 * half, 24.0) {
-                    let mut mask = tiny_skia::Mask::new(w, h).unwrap();
-                    mask.fill_path(&p, FillRule::Winding, true, hat_t);
-                    pm.fill_rect(r, &paint(255, 214, 10, 255), hat_t, Some(&mask));
-                }
-            }
-            let mut tip = tiny_skia::Point::from_xy(640.0, 230.0);
-            hat_t.map_point(&mut tip);
-            circle(&mut pm, tip.x, tip.y, 26.0, &paint(230, 57, 70, 255));
-        }
-        // Text.
-        let title = "Графіка немає!";
-        let tw = self.text.width(title, 104.0);
-        round_rect(&mut pm, 600.0 - tw / 2.0 - 36.0, 60.0, tw + 72.0, 140.0, 30.0, &paint(255, 255, 255, 235));
-        self.text.draw(&mut pm, title, 600.0 - tw / 2.0, 165.0, 104.0, (30, 120, 40, 255));
+
+        let title = "Графіків відключень немає";
+        let tw = self.text.width_bold(title, 50.0);
+        self.text.draw_bold(&mut pm, title, cx - tw / 2.0, 366.0, 50.0, (250, 250, 250, 255));
+
         let sub = "Світло має бути весь день";
-        let sw = self.text.width(sub, 46.0);
-        round_rect(&mut pm, 600.0 - sw / 2.0 - 24.0, 1080.0, sw + 48.0, 74.0, 22.0, &paint(255, 255, 255, 220));
-        self.text.draw(&mut pm, sub, 600.0 - sw / 2.0, 1132.0, 46.0, (40, 40, 40, 255));
-        let foot = format!("перевірено {now_label}");
-        let fw = self.text.width(&foot, 26.0);
-        self.text.draw(&mut pm, &foot, 600.0 - fw / 2.0, 1186.0, 26.0, (110, 90, 40, 255));
+        let sw = self.text.width(sub, 30.0);
+        self.text.draw(&mut pm, sub, cx - sw / 2.0, 418.0, 30.0, (161, 161, 170, 255));
+
+        // Bottom outline badge for timestamp.
+        let foot = format!("Перевірено {now_label} · poweron.loe.lviv.ua");
+        let fw = self.text.width(&foot, 22.0);
+        let bw = fw + 32.0;
+        round_rect(&mut pm, cx - bw / 2.0, 520.0, bw, 40.0, 8.0, &paint(39, 39, 42, 255));
+        round_rect(&mut pm, cx - bw / 2.0 + 1.0, 521.0, bw - 2.0, 38.0, 7.0, &paint(24, 24, 27, 255));
+        self.text.draw(&mut pm, &foot, cx - fw / 2.0, 547.0, 22.0, (161, 161, 170, 255));
+
         pm.encode_png().expect("png")
     }
 }

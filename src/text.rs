@@ -4,13 +4,24 @@ use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use tiny_skia::Pixmap;
 
 pub struct Text {
-    font: FontVec,
+    regular: FontVec,
+    bold: Option<FontVec>,
+}
+
+fn load_first(paths: &[(&str, u32)]) -> Option<FontVec> {
+    for &(path, idx) in paths {
+        if let Ok(data) = std::fs::read(path) {
+            if let Ok(font) = FontVec::try_from_vec_and_index(data, idx) {
+                return Some(font);
+            }
+        }
+    }
+    None
 }
 
 impl Text {
     pub fn load() -> anyhow::Result<Self> {
-        // Linux DejaVu/Noto/Liberation; SF on macOS; Helvetica Neue / Arial as fallbacks.
-        for (path, idx) in [
+        let regular = load_first(&[
             ("/usr/share/fonts/dejavu/DejaVuSans.ttf", 0),
             ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
             ("/usr/share/fonts/noto/NotoSans-Regular.ttf", 0),
@@ -20,25 +31,48 @@ impl Text {
             ("/System/Library/Fonts/Supplemental/Arial.ttf", 0),
             ("C:/Windows/Fonts/segoeui.ttf", 0),
             ("C:/Windows/Fonts/arial.ttf", 0),
-        ] {
-            if let Ok(data) = std::fs::read(path) {
-                if let Ok(font) = FontVec::try_from_vec_and_index(data, idx) {
-                    return Ok(Text { font });
-                }
-            }
-        }
-        anyhow::bail!("no system font with Cyrillic found")
+        ])
+        .ok_or_else(|| anyhow::anyhow!("no system font with Cyrillic found"))?;
+
+        let bold = load_first(&[
+            ("/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf", 0),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0),
+            ("/usr/share/fonts/noto/NotoSans-Bold.ttf", 0),
+            ("/usr/share/fonts/liberation/LiberationSans-Bold.ttf", 0),
+            ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", 0),
+            ("C:/Windows/Fonts/segoeuib.ttf", 0),
+            ("C:/Windows/Fonts/arialbd.ttf", 0),
+        ]);
+
+        Ok(Text { regular, bold })
     }
 
     pub fn width(&self, s: &str, size: f32) -> f32 {
-        let f = self.font.as_scaled(PxScale::from(size));
+        self.width_font(&self.regular, s, size)
+    }
+
+    pub fn width_bold(&self, s: &str, size: f32) -> f32 {
+        self.width_font(self.bold.as_ref().unwrap_or(&self.regular), s, size)
+    }
+
+    fn width_font(&self, font: &FontVec, s: &str, size: f32) -> f32 {
+        let f = font.as_scaled(PxScale::from(size));
         s.chars().map(|c| f.glyph_id(c)).filter(|id| id.0 != 0).map(|id| f.h_advance(id)).sum()
     }
 
-    /// Draws `s` with its baseline at `y`. Returns the x after the last glyph.
+    /// Draws `s` with its baseline at `y` using regular weight. Returns the x after the last glyph.
     pub fn draw(&self, pm: &mut Pixmap, s: &str, x: f32, y: f32, size: f32, rgba: (u8, u8, u8, u8)) -> f32 {
+        self.draw_font(&self.regular, pm, s, x, y, size, rgba)
+    }
+
+    /// Draws `s` with its baseline at `y` using bold weight.
+    pub fn draw_bold(&self, pm: &mut Pixmap, s: &str, x: f32, y: f32, size: f32, rgba: (u8, u8, u8, u8)) -> f32 {
+        self.draw_font(self.bold.as_ref().unwrap_or(&self.regular), pm, s, x, y, size, rgba)
+    }
+
+    fn draw_font(&self, font: &FontVec, pm: &mut Pixmap, s: &str, x: f32, y: f32, size: f32, rgba: (u8, u8, u8, u8)) -> f32 {
         let scale = PxScale::from(size);
-        let f = self.font.as_scaled(scale);
+        let f = font.as_scaled(scale);
         let (w, h) = (pm.width() as i32, pm.height() as i32);
         let data = pm.data_mut();
         let mut pen = x;
@@ -49,7 +83,7 @@ impl Text {
             }
             let glyph = id.with_scale_and_position(scale, ab_glyph::point(pen, y));
             pen += f.h_advance(id);
-            let Some(outline) = self.font.outline_glyph(glyph) else { continue };
+            let Some(outline) = font.outline_glyph(glyph) else { continue };
             let b = outline.px_bounds();
             outline.draw(|gx, gy, cov| {
                 let (px, py) = (b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32);
