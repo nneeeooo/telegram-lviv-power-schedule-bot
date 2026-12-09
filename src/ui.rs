@@ -1,13 +1,15 @@
 //! The menu lives in the card itself (message 1): its caption + inline buttons change per step, the
-//! picture stays. Text the user types (street + house, a custom name) is deleted right away, so the
-//! chat keeps exactly two messages: the card and the latest info message.
+//! picture stays. Text the user types (filter, street + house, custom name) is deleted right away,
+//! so the chat keeps exactly two messages: the card and the latest info message.
 //!
-//! Add flow: громада (buttons) -> населений пункт (buttons) -> "вулиця будинок" (typed) ->
-//! [street / building / group buttons when ambiguous] -> name (buttons or typed).
+//! Add flow:
+//! - Quick shortcut: "🏙 Львів" -> straight to street + house
+//! - Or: громада (buttons or typed filter) -> населений пункт (buttons or typed filter) ->
+//!   "вулиця будинок" (typed) -> [street / building / group buttons when ambiguous] -> name.
 
 use crate::loe::{self, Named};
 use crate::state::House;
-use crate::tg::{btn, inline};
+use crate::tg::{self, btn, inline};
 use crate::{caption, App};
 use serde_json::Value;
 
@@ -19,8 +21,9 @@ pub enum Menu {
     #[default]
     Main,
     Houses,
-    Otg { page: usize },
-    City { otg: Named, page: usize },
+    Rename { idx: usize },
+    Otg { page: usize, filter: Option<String> },
+    City { otg: Named, page: usize, filter: Option<String> },
     Address { city: Named },
     Street { city: Named, building: String, options: Vec<Named> },
     Building { city: Named, street: Named, similar: Vec<String> },
@@ -33,7 +36,7 @@ pub enum Menu {
 #[derive(Clone, Debug, Default)]
 pub struct Ui {
     pub menu: Menu,
-    /// One-line hint / error shown above the step (e.g. "street not found").
+    /// One-line hint / error shown above the step (plain text, escaped in `face`).
     pub note: Option<String>,
 }
 
@@ -43,7 +46,7 @@ fn back(label: &str, data: &str) -> Vec<(String, String)> {
     vec![btn(label, data)]
 }
 
-/// Paged grid of names, `prefix:<index>` callbacks, plus prev/next.
+/// Paged grid of names, `prefix:<id>` callbacks, plus prev/next.
 fn paged(items: &[Named], page: usize, prefix: &str, cols: usize) -> Rows {
     let pages = items.len().div_ceil(PAGE).max(1);
     let page = page.min(pages - 1);
@@ -51,8 +54,7 @@ fn paged(items: &[Named], page: usize, prefix: &str, cols: usize) -> Rows {
     let slice = &items[start..(start + PAGE).min(items.len())];
     let mut rows: Rows = slice
         .chunks(cols)
-        .enumerate()
-        .map(|(r, ch)| ch.iter().enumerate().map(|(c, n)| btn(n.name.clone(), format!("{prefix}:{}", start + r * cols + c))).collect())
+        .map(|ch| ch.iter().map(|n| btn(n.name.clone(), format!("{prefix}:{}", n.id))).collect())
         .collect();
     if pages > 1 {
         let mut nav = vec![];
@@ -68,53 +70,112 @@ fn paged(items: &[Named], page: usize, prefix: &str, cols: usize) -> Rows {
     rows
 }
 
+fn filter_items(items: Vec<Named>, filter: Option<&str>) -> Vec<Named> {
+    match filter {
+        Some(q) if !q.trim().is_empty() => loe::search(&items, q, 60).into_iter().cloned().collect(),
+        _ => items,
+    }
+}
+
 impl App {
-    /// Caption + keyboard of the card for the chat's current menu.
+    pub async fn show_note(&self, chat: i64, note: &str) {
+        let menu = self.menu(chat).await;
+        self.set_ui(chat, menu, Some(note.to_string())).await;
+        self.redraw_caption(chat).await;
+        if let Some(u) = self.ui.lock().await.get_mut(&chat) {
+            u.note = None;
+        }
+    }
+
+    /// Caption + keyboard of the card for the chat's current menu (HTML).
     pub async fn face(&self, chat: i64) -> (String, Value) {
         let ui = self.ui.lock().await.get(&chat).cloned().unwrap_or_default();
         let houses = self.state.lock().await.chats.get(&chat).map(|c| c.houses.clone()).unwrap_or_default();
-        let note = ui.note.map(|n| format!("{n}\n\n")).unwrap_or_default();
+        let note = ui.note.map(|n| format!("{}\n\n", tg::esc(&n))).unwrap_or_default();
         let (text, rows): (String, Rows) = match &ui.menu {
             Menu::Main => {
                 let s = self.last.lock().await.clone().unwrap_or_default();
-                (
-                    caption(&s, &houses),
+                let rows = if houses.is_empty() {
+                    vec![vec![btn("➕ Додати адресу", "add"), btn("🔄 Оновити", "refresh")]]
+                } else {
                     vec![
-                        vec![btn("➕ Слідкувати за адресою", "add")],
+                        vec![btn("🔄 Оновити", "refresh"), btn("➕ Додати", "add")],
                         vec![btn(format!("📋 Мої адреси ({})", houses.len()), "list")],
-                    ],
-                )
+                    ]
+                };
+                (caption(&s, &houses), rows)
             }
             Menu::Houses => {
                 if houses.is_empty() {
                     ("Адрес ще немає.".into(), vec![vec![btn("➕ Додати", "add"), btn("⬅️ Назад", "main")]])
                 } else {
-                    let lines: Vec<String> =
-                        houses.iter().map(|h| format!("• {} — {} (група {})", h.name, h.address, h.groups.join(", "))).collect();
+                    let lines: Vec<String> = houses
+                        .iter()
+                        .map(|h| {
+                            format!(
+                                "• <b>{}</b> — {} (група <code>{}</code>)",
+                                tg::esc(&h.name),
+                                tg::esc(&h.address),
+                                tg::esc(&h.groups.join(", "))
+                            )
+                        })
+                        .collect();
                     let mut rows: Rows = houses
                         .iter()
                         .enumerate()
-                        .map(|(i, h)| vec![btn(format!("🗑 {} · {}", h.name, h.groups.join(", ")), format!("del:{i}"))])
+                        .map(|(i, h)| vec![btn(format!("✏️ {}", h.name), format!("ren:{i}")), btn("🗑 Видалити", format!("del:{i}"))])
                         .collect();
                     rows.push(vec![btn("➕ Додати", "add"), btn("⬅️ Назад", "main")]);
-                    (format!("Мої адреси:\n{}\n\n🗑 — перестати слідкувати.", lines.join("\n")), rows)
+                    (format!("<b>Мої адреси:</b>\n{}\n\n✏️ — перейменувати, 🗑 — видалити.", lines.join("\n")), rows)
                 }
             }
-            Menu::Otg { page } => {
-                let otgs = self.loe.otgs().await.unwrap_or_default();
-                let mut rows = paged(&otgs, *page, "o", 3);
-                rows.push(vec![btn("🔢 Знаю свою групу", "groups"), btn("✖️ Скасувати", "main")]);
-                ("Крок 1/3 · Вибери громаду (ОТГ):".into(), rows)
+            Menu::Rename { idx } => {
+                let cur = houses.get(*idx).map(|h| h.name.as_str()).unwrap_or("");
+                (
+                    format!("✏️ <b>Нова назва для «{}»</b>\nНапиши нову назву (до 40 символів).", tg::esc(cur)),
+                    vec![back("⬅️ Назад", "list")],
+                )
             }
-            Menu::City { otg, page } => {
-                let cities = self.loe.cities(otg).await.unwrap_or_default();
-                let mut rows = paged(&cities, *page, "c", 3);
-                rows.push(back("⬅️ До громад", "add"));
-                (format!("Крок 2/3 · {} громада: вибери населений пункт:", otg.name), rows)
+            Menu::Otg { page, filter } => {
+                let all = self.loe.otgs().await.unwrap_or_default();
+                let shown = filter_items(all, filter.as_deref());
+                let mut rows = vec![vec![btn("🏙 Львів (швидко)", "lviv"), btn("🔢 Знаю групу", "groups")]];
+                rows.extend(paged(&shown, *page, "o", 3));
+                if filter.is_some() {
+                    rows.push(vec![btn("🔄 Скинути пошук", "add"), btn("✖️ Скасувати", "main")]);
+                } else {
+                    rows.push(back("✖️ Скасувати", "main"));
+                }
+                let hint = match filter {
+                    Some(q) => format!("Пошук: <code>{}</code> ({} збігів)", tg::esc(q), shown.len()),
+                    None => "Вибери громаду (ОТГ) або напиши назву для пошуку:".into(),
+                };
+                (format!("<b>Крок 1/3</b> · {hint}"), rows)
+            }
+            Menu::City { otg, page, filter } => {
+                let all = self.loe.cities(otg).await.unwrap_or_default();
+                let shown = filter_items(all, filter.as_deref());
+                let mut rows = paged(&shown, *page, "c", 3);
+                if filter.is_some() {
+                    rows.push(vec![btn("🔄 Скинути пошук", "c_clear"), btn("⬅️ До громад", "add")]);
+                } else {
+                    rows.push(vec![btn("⬅️ До громад", "add"), btn("✖️ Скасувати", "main")]);
+                }
+                let hint = match filter {
+                    Some(q) => format!("Пошук: <code>{}</code> ({} збігів)", tg::esc(q), shown.len()),
+                    None => "Вибери населений пункт або напиши назву для пошуку:".into(),
+                };
+                (format!("<b>Крок 2/3</b> · {} громада\n{hint}", tg::esc(&otg.name)), rows)
             }
             Menu::Address { city } => (
-                format!("Крок 3/3 · {}\nНапиши вулицю і номер будинку одним повідомленням, наприклад:\nГородоцька 171", city.name),
-                vec![back("✖️ Скасувати", "main")],
+                format!(
+                    "<b>Крок 3/3</b> · {}\nНапиши вулицю і номер будинку одним повідомленням, наприклад:\n<code>Городоцька 171</code>",
+                    tg::esc(&city.name)
+                ),
+                vec![
+                    vec![btn("🔢 Знаю групу", "groups"), btn("⬅️ Інше місто", "add")],
+                    back("✖️ Скасувати", "main"),
+                ],
             ),
             Menu::Street { city, building, options } => {
                 let mut rows: Rows = options
@@ -122,8 +183,11 @@ impl App {
                     .enumerate()
                     .map(|(r, ch)| ch.iter().enumerate().map(|(c, s)| btn(s.name.clone(), format!("s:{}", r * 2 + c))).collect())
                     .collect();
-                rows.push(back("✖️ Скасувати", "main"));
-                (format!("{}: яка вулиця? (будинок {building})", city.name), rows)
+                rows.push(vec![btn("⬅️ Інша вулиця", "back_addr"), btn("✖️ Скасувати", "main")]);
+                (
+                    format!("<b>{}</b>: яка вулиця? (будинок <code>{}</code>)", tg::esc(&city.name), tg::esc(building)),
+                    rows,
+                )
             }
             Menu::Building { city, street, similar } => {
                 let mut rows: Rows = similar
@@ -131,23 +195,38 @@ impl App {
                     .enumerate()
                     .map(|(r, ch)| ch.iter().enumerate().map(|(c, n)| btn(n.clone(), format!("b:{}", r * 4 + c))).collect())
                     .collect();
+                rows.push(vec![btn("🔢 Вибрати групу", "groups"), btn("⬅️ Інша вулиця", "back_addr")]);
                 rows.push(back("✖️ Скасувати", "main"));
-                (format!("{}, {}: такого номера немає. Може, один з цих? Або напиши ще раз «вулиця номер».", city.name, street.name), rows)
+                (
+                    format!(
+                        "<b>{}, {}</b>: такого номера немає.\nМоже, один з цих? Або напиши ще раз «вулиця номер».",
+                        tg::esc(&city.name),
+                        tg::esc(&street.name)
+                    ),
+                    rows,
+                )
             }
             Menu::Groups => {
                 let groups: Vec<String> = (1..=6).flat_map(|q| [format!("{q}.1"), format!("{q}.2")]).collect();
                 let mut rows: Rows = groups.chunks(4).map(|ch| ch.iter().map(|g| btn(g.clone(), format!("g:{g}"))).collect()).collect();
-                rows.push(back("⬅️ Назад", "add"));
-                ("Вибери групу (чергу) ГПВ:".into(), rows)
+                rows.push(vec![btn("⬅️ Назад", "add"), btn("✖️ Скасувати", "main")]);
+                ("<b>Вибери групу (чергу) ГПВ:</b>".into(), rows)
             }
             Menu::PickGroup { label, groups } => {
                 let mut rows: Rows = vec![groups.iter().map(|g| btn(format!("Група {g}"), format!("pg:{g}"))).collect()];
                 rows.push(vec![btn("Всі групи", "pg:all")]);
                 rows.push(back("✖️ Скасувати", "main"));
-                (format!("{label}\nУ будинку кілька груп ({}). Яка твоя? Не знаєш — «Всі групи».", groups.join(", ")), rows)
+                (
+                    format!(
+                        "<b>{}</b>\nУ будинку кілька груп (<code>{}</code>). Яка твоя?\nЯкщо не знаєш — натисни «Всі групи».",
+                        tg::esc(label),
+                        tg::esc(&groups.join(", "))
+                    ),
+                    rows,
+                )
             }
             Menu::Name { label, groups } => (
-                format!("{label} — група {}\nЯк назвати?", groups.join(", ")),
+                format!("<b>{}</b> — група <code>{}</code>\nЯк назвати?", tg::esc(label), tg::esc(&groups.join(", "))),
                 vec![
                     NAMES.iter().take(2).enumerate().map(|(i, n)| btn(*n, format!("n:{i}"))).collect(),
                     NAMES.iter().skip(2).enumerate().map(|(i, n)| btn(*n, format!("n:{}", i + 2))).collect(),
@@ -155,7 +234,10 @@ impl App {
                     back("✖️ Скасувати", "main"),
                 ],
             ),
-            Menu::OwnName { label, .. } => (format!("{label}\nНапиши назву (до 40 символів)."), vec![back("✖️ Скасувати", "main")]),
+            Menu::OwnName { label, .. } => (
+                format!("<b>{}</b>\nНапиши назву (до 40 символів).", tg::esc(label)),
+                vec![back("✖️ Скасувати", "main")],
+            ),
         };
         (format!("{note}{text}"), inline(rows))
     }
@@ -175,13 +257,22 @@ impl App {
     }
 
     async fn finish(&self, chat: i64, name: String, label: String, groups: Vec<String>) {
-        let n = name.clone();
-        {
+        let duplicate = {
             let mut st = self.state.lock().await;
-            st.chats.entry(chat).or_default().houses.push(House { name, address: label, groups });
-            st.save().await;
-        }
-        self.set_ui(chat, Menu::Main, Some(format!("✅ Слідкую за «{n}»"))).await;
+            let c = st.chats.entry(chat).or_default();
+            let exists = c.houses.iter().any(|h| h.address == label && h.groups == groups);
+            if !exists {
+                c.houses.push(House { name: name.clone(), address: label, groups });
+                st.save().await;
+            }
+            exists
+        };
+        let note = if duplicate {
+            format!("ℹ️ Адреса вже відстежується")
+        } else {
+            format!("✅ Слідкую за «{name}»")
+        };
+        self.set_ui(chat, Menu::Main, Some(note)).await;
         self.sync_chat(chat, true).await;
         // The note is a one-shot: the next redraw shows the plain main screen.
         if let Some(u) = self.ui.lock().await.get_mut(&chat) {
@@ -189,13 +280,41 @@ impl App {
         }
     }
 
-    /// Typed text: only the address and own-name steps take input. The message is always deleted.
+    /// Typed text: filter in Otg/City, address in Address/Building, name in OwnName/Rename.
     pub async fn on_input(&self, chat: i64, text: &str) {
+        let q = text.trim();
+        if q.is_empty() {
+            return;
+        }
         match self.menu(chat).await {
-            Menu::Address { city } | Menu::Building { city, .. } => self.on_address(chat, city, text).await,
+            Menu::Otg { .. } => {
+                self.go(chat, Menu::Otg { page: 0, filter: Some(q.to_string()) }, None).await;
+            }
+            Menu::City { otg, .. } => {
+                self.go(chat, Menu::City { otg, page: 0, filter: Some(q.to_string()) }, None).await;
+            }
+            Menu::Address { city } | Menu::Building { city, .. } => self.on_address(chat, city, q).await,
             Menu::OwnName { label, groups } => {
-                let name: String = text.trim().chars().take(40).collect();
+                let name: String = q.chars().take(40).collect();
                 self.finish(chat, name, label, groups).await;
+            }
+            Menu::Rename { idx } => {
+                let name: String = q.chars().take(40).collect();
+                let old = {
+                    let mut st = self.state.lock().await;
+                    let c = st.chats.entry(chat).or_default();
+                    let old = c.houses.get_mut(idx).map(|h| std::mem::replace(&mut h.name, name.clone()));
+                    if old.is_some() {
+                        st.save().await;
+                    }
+                    old
+                };
+                let note = old.map(|o| format!("✏️ «{o}» → «{name}»"));
+                self.set_ui(chat, Menu::Houses, note).await;
+                self.sync_chat(chat, true).await;
+                if let Some(u) = self.ui.lock().await.get_mut(&chat) {
+                    u.note = None;
+                }
             }
             _ => {}
         }
@@ -250,20 +369,35 @@ impl App {
     pub async fn on_button(&self, chat: i64, data: &str) {
         let (kind, val) = data.split_once(':').unwrap_or((data, ""));
         let i: usize = val.parse().unwrap_or(usize::MAX);
+        let id_val: i64 = val.parse().unwrap_or(-1);
         let menu = self.menu(chat).await;
         match (kind, menu) {
             ("noop", _) => {}
             ("main", _) => self.go(chat, Menu::Main, None).await,
             ("refresh", _) => {
                 if let Err(e) = self.fetch().await {
-                    self.go(chat, Menu::Main, Some(format!("⚠️ {e}"))).await;
+                    self.show_note(chat, &format!("⚠️ Не вдалось оновити: {e}")).await;
                 } else {
                     self.sync_chat(chat, true).await;
                 }
             }
             ("list", _) => self.go(chat, Menu::Houses, None).await,
-            ("add", _) => self.go(chat, Menu::Otg { page: 0 }, None).await,
+            ("add", _) => self.go(chat, Menu::Otg { page: 0, filter: None }, None).await,
             ("groups", _) => self.go(chat, Menu::Groups, None).await,
+            ("lviv", _) => {
+                let otgs = self.loe.otgs().await.unwrap_or_default();
+                if let Some(otg) = otgs.iter().find(|o| o.name == "Львівська") {
+                    let cities = self.loe.cities(otg).await.unwrap_or_default();
+                    if let Some(city) = cities.into_iter().find(|c| c.name == "Львів") {
+                        return self.go(chat, Menu::Address { city }, None).await;
+                    }
+                }
+                self.go(chat, Menu::Otg { page: 0, filter: None }, Some("⚠️ Не вдалось завантажити Львів, вибери зі списку.".into())).await;
+            }
+            ("back_addr", Menu::Street { city, .. }) | ("back_addr", Menu::Building { city, .. }) => {
+                self.go(chat, Menu::Address { city }, None).await;
+            }
+            ("ren", _) => self.go(chat, Menu::Rename { idx: i }, None).await,
             ("del", _) => {
                 let removed = {
                     let mut st = self.state.lock().await;
@@ -275,20 +409,22 @@ impl App {
                 self.set_ui(chat, Menu::Houses, removed.map(|h| format!("Більше не слідкую за «{}»", h.name))).await;
                 self.sync_chat(chat, true).await;
             }
-            ("op", _) => self.go(chat, Menu::Otg { page: i }, None).await,
+            ("op", Menu::Otg { filter, .. }) => self.go(chat, Menu::Otg { page: i, filter }, None).await,
+            ("op", _) => self.go(chat, Menu::Otg { page: i, filter: None }, None).await,
             ("o", _) => {
                 let otgs = self.loe.otgs().await.unwrap_or_default();
-                match otgs.get(i) {
-                    Some(otg) => self.go(chat, Menu::City { otg: otg.clone(), page: 0 }, None).await,
-                    None => self.go(chat, Menu::Otg { page: 0 }, None).await,
+                match otgs.into_iter().find(|o| o.id == id_val) {
+                    Some(otg) => self.go(chat, Menu::City { otg, page: 0, filter: None }, None).await,
+                    None => self.go(chat, Menu::Otg { page: 0, filter: None }, None).await,
                 }
             }
-            ("cp", Menu::City { otg, .. }) => self.go(chat, Menu::City { otg, page: i }, None).await,
+            ("c_clear", Menu::City { otg, .. }) => self.go(chat, Menu::City { otg, page: 0, filter: None }, None).await,
+            ("cp", Menu::City { otg, filter, .. }) => self.go(chat, Menu::City { otg, page: i, filter }, None).await,
             ("c", Menu::City { otg, .. }) => {
                 let cities = self.loe.cities(&otg).await.unwrap_or_default();
-                match cities.get(i) {
-                    Some(city) => self.go(chat, Menu::Address { city: city.clone() }, None).await,
-                    None => self.go(chat, Menu::City { otg, page: 0 }, None).await,
+                match cities.into_iter().find(|c| c.id == id_val) {
+                    Some(city) => self.go(chat, Menu::Address { city }, None).await,
+                    None => self.go(chat, Menu::City { otg, page: 0, filter: None }, None).await,
                 }
             }
             ("s", Menu::Street { city, building, options }) => match options.get(i) {

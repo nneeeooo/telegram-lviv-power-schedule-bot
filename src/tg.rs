@@ -84,6 +84,10 @@ pub struct Chat {
     pub id: i64,
 }
 
+pub fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
 /// Inline keyboard from rows of (label, callback_data).
 pub fn inline(rows: Vec<Vec<(String, String)>>) -> Value {
     let rows: Vec<Vec<Value>> = rows
@@ -118,6 +122,7 @@ impl Bot {
 
     /// Delete everything deletable in every known chat (bot + user messages; Telegram only
     /// allows messages younger than 48 h). Returns (chats, ids tried).
+    #[allow(dead_code)]
     pub async fn clean_all(&self) -> (usize, i64) {
         let chats: Vec<(i64, i64)> = self.seen.lock().unwrap().iter().map(|(c, m)| (*c, *m)).collect();
         let mut tried = 0;
@@ -183,7 +188,7 @@ impl Bot {
 
     /// Sends a text message, returns its message_id.
     pub async fn send_text(&self, chat: i64, text: &str) -> Result<i64, TgError> {
-        let m = self.post::<Message>("sendMessage", json!({"chat_id": chat, "text": text})).await?;
+        let m = self.post::<Message>("sendMessage", json!({"chat_id": chat, "text": text, "parse_mode": "HTML"})).await?;
         self.note(chat, m.message_id);
         Ok(m.message_id)
     }
@@ -221,6 +226,7 @@ impl Bot {
         let form = Form::new()
             .text("chat_id", chat.to_string())
             .text("caption", caption.to_string())
+            .text("parse_mode", "HTML")
             .text("reply_markup", kb.to_string())
             .part("photo", Self::png(png));
         let req = self.http.post(format!("{}/sendPhoto", self.base)).multipart(form);
@@ -231,7 +237,7 @@ impl Bot {
 
     /// Replaces picture, caption and keyboard of an existing photo message.
     pub async fn edit_photo(&self, chat: i64, msg: i64, png: Vec<u8>, caption: &str, kb: &Value) -> Result<(), TgError> {
-        let media = json!({"type": "photo", "media": "attach://card", "caption": caption});
+        let media = json!({"type": "photo", "media": "attach://card", "caption": caption, "parse_mode": "HTML"});
         let form = Form::new()
             .text("chat_id", chat.to_string())
             .text("message_id", msg.to_string())
@@ -245,7 +251,7 @@ impl Bot {
     /// Replaces the text of a text message (quiet: no notification).
     // (used by both bots)
     pub async fn edit_text(&self, chat: i64, msg: i64, text: &str) -> Result<(), TgError> {
-        self.post::<Value>("editMessageText", json!({"chat_id": chat, "message_id": msg, "text": text}))
+        self.post::<Value>("editMessageText", json!({"chat_id": chat, "message_id": msg, "text": text, "parse_mode": "HTML"}))
             .await
             .map(|_| ())
     }
@@ -254,7 +260,7 @@ impl Bot {
     pub async fn edit_caption(&self, chat: i64, msg: i64, caption: &str, kb: &Value) -> Result<(), TgError> {
         self.post::<Value>(
             "editMessageCaption",
-            json!({"chat_id": chat, "message_id": msg, "caption": caption, "reply_markup": kb}),
+            json!({"chat_id": chat, "message_id": msg, "caption": caption, "parse_mode": "HTML", "reply_markup": kb}),
         )
         .await
         .map(|_| ())
