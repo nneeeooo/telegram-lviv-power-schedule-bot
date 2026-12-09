@@ -34,35 +34,41 @@ fn now_kyiv() -> chrono::DateTime<chrono_tz::Tz> {
     Utc::now().with_timezone(&Kyiv)
 }
 
-/// Fingerprint of what a chat would see: published schedule + its houses.
+/// Fingerprint of what a chat would see: published schedule for its groups + its houses.
 fn fingerprint(s: &Schedules, houses: &[House]) -> String {
+    let groups: Vec<String> = houses.iter().flat_map(|h| h.groups.iter().cloned()).collect();
     let h: Vec<String> = houses.iter().map(|h| format!("{}={}", h.name, h.groups.join(","))).collect();
-    format!("{}\n##\n{}", s.fingerprint(), h.join(";"))
+    format!("{}\n##\n{}", s.fingerprint_for(&groups), h.join(";"))
 }
 
 fn who(h: &House, g: &str) -> String {
     if h.name.contains(g) { h.name.clone() } else { format!("{} ({g})", h.name) }
 }
 
-/// Caption of the card on the main screen.
+/// Caption of the card on the main screen (HTML).
 pub fn caption(s: &Schedules, houses: &[House]) -> String {
     if s.is_empty() {
-        return "🎉 Графіків відключень немає".into();
+        return "🎉 <b>Графіків відключень немає</b>\nСвітло має бути весь день.".into();
     }
-    let mut out = "💡 Графік відключень".to_string();
+    let mut out = "💡 <b>Графік відключень</b>".to_string();
     if let Some(a) = s.as_of() {
-        out += &format!(" · станом на {a}");
+        out += &format!(" · <i>станом на {}</i>", tg::esc(a));
     }
-    out += "\n";
-    if let Some(d) = &s.today {
-        let n = now_kyiv();
-        let now = n.hour() * 60 + n.minute();
+    let n = now_kyiv();
+    let today = n.date_naive();
+    let now = n.hour() * 60 + n.minute();
+    if let Some(d) = s.today.as_ref().filter(|d| d.date.map_or(true, |x| x == today)) {
+        out += "\n";
         for h in houses {
             for g in &h.groups {
                 let w = d.groups.get(g).map(|w| status_now(w, now)).unwrap_or_else(|| "немає в графіку".into());
-                out += &format!("\n{}: {w}", who(h, g));
+                out += &format!("\n<b>{}</b>: {}", tg::esc(&who(h, g)), w);
             }
         }
+    }
+    if let Some(tm) = &s.tomorrow {
+        let label = tm.date.map(|d| d.format("%d.%m").to_string()).unwrap_or_else(|| "завтра".into());
+        out += &format!("\n\n📅 Є графік на завтра (<code>{label}</code>)");
     }
     out
 }
@@ -120,21 +126,77 @@ fn dot_at(s: &Schedules, houses: &[House], today: chrono::NaiveDate, now: u32) -
     if upcoming { "🟠" } else { "🟢" }
 }
 
-/// Message 2: dot + "Оновлення графіків (17.10 о 18:56)" or "Без графіків", and when checked.
-fn info_text(s: &Schedules, houses: &[House]) -> String {
-    let checked = format!("(Перевірено о {})", now_kyiv().format("%H:%M"));
+#[derive(Clone, Copy)]
+enum InfoReason<'a> {
+    ScheduleChanged { had_schedule: bool },
+    DotChanged { old_dot: Option<&'a str> },
+    Quiet,
+}
+
+fn tracked_summary(s: &Schedules, houses: &[House]) -> Option<String> {
+    if s.is_empty() || houses.is_empty() {
+        return None;
+    }
+    let n = now_kyiv();
+    let today = n.date_naive();
+    let mut lines = Vec::new();
+    for (tag, d) in [("Сьогодні", &s.today), ("Завтра", &s.tomorrow)] {
+        let Some(d) = d else { continue };
+        if tag == "Сьогодні" && d.date.is_some_and(|x| x != today) {
+            continue;
+        }
+        let mut parts = Vec::new();
+        for h in houses {
+            for g in &h.groups {
+                let desc = match d.groups.get(g) {
+                    None => "немає в графіку".into(),
+                    Some(w) if w.is_empty() => "без відключень".into(),
+                    Some(w) => w.iter().map(|&(a, b)| format!("{}–{}", render::hm(a), render::hm(b))).collect::<Vec<_>>().join(", "),
+                };
+                parts.push(format!("{}: <code>{desc}</code>", tg::esc(&who(h, g))));
+            }
+        }
+        if !parts.is_empty() {
+            lines.push(format!("<b>{tag}</b>: {}", parts.join(" · ")));
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Message 2: dot + status/update header, summary, and when checked.
+fn info_text(s: &Schedules, houses: &[House], reason: InfoReason<'_>) -> String {
+    let checked = format!("<i>Перевірено о {}</i>", now_kyiv().format("%H:%M"));
     let d = dot(s, houses);
     if s.is_empty() {
-        return format!("{d} Без графіків\n{checked}");
+        let title = match reason {
+            InfoReason::ScheduleChanged { had_schedule: true } => "🎉 <b>Графіки відключень скасовано</b>",
+            _ => "🟢 <b>Без графіків</b>",
+        };
+        return format!("{title}\n{checked}");
     }
     let at = s.as_of().map(as_of_label).unwrap_or_else(|| "дата невідома".into());
-    format!("{d} Оновлення графіків\n({at})\n{checked}")
+    let header = match reason {
+        InfoReason::ScheduleChanged { had_schedule: false } => format!("{d} <b>Зʼявився графік відключень</b> ({at})"),
+        InfoReason::ScheduleChanged { had_schedule: true } => format!("{d} <b>Оновлено графік відключень</b> ({at})"),
+        InfoReason::DotChanged { old_dot } => match d {
+            "🔴" => format!("{d} <b>Світло вимкнули за графіком</b>"),
+            "🟠" if old_dot == Some("🔴") => format!("{d} <b>Світло зʼявилось</b> (ще є відключення)"),
+            "🟢" => format!("{d} <b>Світло є, відключень більше немає</b>"),
+            _ => format!("{d} <b>Статус оновлено</b> ({at})"),
+        },
+        InfoReason::Quiet => format!("{d} <b>Актуальний графік</b> ({at})"),
+    };
+    match tracked_summary(s, houses) {
+        Some(sum) => format!("{header}\n{sum}\n{checked}"),
+        None => format!("{header}\n{checked}"),
+    }
 }
 
 fn card_png(r: &Renderer, s: &Schedules, houses: &[House]) -> Vec<u8> {
     let n = now_kyiv();
     let label = n.format("%H:%M %d.%m").to_string();
-    tokio::task::block_in_place(|| if s.is_empty() { r.frog(&label) } else { r.schedule(s, houses, n.date_naive(), n.hour(), &label) })
+    let now_min = n.hour() * 60 + n.minute();
+    tokio::task::block_in_place(|| if s.is_empty() { r.no_schedule(&label) } else { r.schedule(s, houses, n.date_naive(), now_min, &label) })
 }
 
 /// Current chat layout version (see state::Chat::v).
@@ -170,10 +232,10 @@ impl App {
     /// Bring both messages in line with the schedule. `force` redraws the card even if unchanged.
     async fn sync_chat(&self, chat: i64, force: bool) {
         let s = self.schedules().await;
-        let (houses, card, info, drawn, old_dot) = {
+        let (houses, card, info, drawn, old_dot, had_schedule) = {
             let st = self.state.lock().await;
             let Some(c) = st.chats.get(&chat) else { return };
-            (c.houses.clone(), c.card_msg, c.info_msg, c.drawn.clone(), c.info_dot.clone())
+            (c.houses.clone(), c.card_msg, c.info_msg, c.drawn.clone(), c.info_dot.clone(), c.had_schedule)
         };
         let fp = fingerprint(&s, &houses);
         // `drawn` = fingerprint + the hour the card's "now" arrow points at: a new hour redraws
@@ -181,9 +243,16 @@ impl App {
         let hour_fp = format!("{fp}\n#hour={}", now_kyiv().hour());
         let changed = drawn.as_deref().map(|d| d.rsplit_once("\n#hour=").map_or(d, |x| x.0)) != Some(fp.as_str());
         let hour_stale = drawn.as_deref() != Some(hour_fp.as_str());
-        let text = info_text(&s, &houses);
         let new_dot = dot(&s, &houses).to_string();
         let dot_changed = old_dot.as_deref() != Some(new_dot.as_str());
+        let reason = if changed {
+            InfoReason::ScheduleChanged { had_schedule }
+        } else if dot_changed {
+            InfoReason::DotChanged { old_dot: old_dot.as_deref() }
+        } else {
+            InfoReason::Quiet
+        };
+        let text = info_text(&s, &houses, reason);
         if !changed && !hour_stale && !force && card.is_some() {
             if let Some(id) = info {
                 if dot_changed {
@@ -222,9 +291,10 @@ impl App {
             },
             None => self.send_card(chat, png, &cap, &kb).await,
         };
-        // Message 2: delete + send again on every change (or when it is missing).
+        // Message 2: delete + send again on schedule/dot change (or when missing);
+        // otherwise edit in place so manual /refresh updates "Перевірено о HH:MM".
         let mut info_new = info;
-        if changed || info.is_none() {
+        if changed || dot_changed || info.is_none() {
             if let Some(old) = info {
                 self.bot.delete(chat, old).await.ok();
             }
@@ -235,6 +305,8 @@ impl App {
                     None
                 }
             };
+        } else if let Some(id) = info {
+            self.bot.edit_text(chat, id, &text).await.ok();
         }
         let mut st = self.state.lock().await;
         if let Some(c) = st.chats.get_mut(&chat) {
@@ -313,8 +385,10 @@ impl App {
             "/refresh" if self.state.lock().await.chats.contains_key(&chat) => {
                 if let Err(e) = self.fetch().await {
                     eprintln!("refresh {chat}: {e:#}");
+                    self.show_note(chat, "⚠️ Не вдалось оновити графік з ЛОЕ. Спробуй ще раз.").await;
+                } else {
+                    self.sync_chat(chat, true).await;
                 }
-                self.sync_chat(chat, true).await;
             }
             _ => {
                 let known = self.state.lock().await.chats.contains_key(&chat);
@@ -369,7 +443,7 @@ async fn main() -> Result<()> {
             .map(|g| House { name: format!("Група {g}"), address: String::new(), groups: vec![g.clone()] })
             .collect();
         std::fs::write(&out, card_png(&r, &s, &houses))?;
-        println!("{}\n-- info --\n{}\n-> {out}", caption(&s, &houses), info_text(&s, &houses));
+        println!("{}\n-- info --\n{}\n-> {out}", caption(&s, &houses), info_text(&s, &houses, InfoReason::Quiet));
         return Ok(());
     }
 
@@ -388,30 +462,27 @@ async fn main() -> Result<()> {
     });
     println!("power bot up, {} chat(s), check every {every} s", app.state.lock().await.chats.len());
 
-    // Clean every chat (all users) before starting: delete all bot + user messages Telegram still
-    // allows (< 48 h), then send each subscribed chat a fresh card + info pair.
-    let known: Vec<(i64, i64)> = app
+    // Clean & reset only chats that are missing messages or on an older layout version.
+    let stale_chats: Vec<i64> = app
         .state
         .lock()
         .await
         .chats
         .iter()
-        .map(|(c, x)| (*c, x.card_msg.into_iter().chain(x.info_msg).max().unwrap_or(0) + 30))
+        .filter(|(_, c)| c.v < LAYOUT || c.card_msg.is_none() || c.info_msg.is_none())
+        .map(|(id, _)| *id)
         .collect();
-    for (chat, id) in &known {
-        app.bot.note(*chat, *id);
-    }
+    let all_chats: Vec<i64> = app.state.lock().await.chats.keys().copied().collect();
     if let Err(e) = app.bot.set_commands(&[("start", "Почати / статус бота"), ("refresh", "Оновити зараз")]).await {
         eprintln!("setMyCommands: {}", e.text());
     }
-    let (n, tried) = app.bot.clean_all().await;
-    println!("cleaned {n} chat(s), {tried} message ids");
-    for (chat, _) in known {
-        if let Some(c) = app.state.lock().await.chats.get_mut(&chat) {
-            c.card_msg = None;
-            c.info_msg = None;
+    for chat in &stale_chats {
+        app.start(*chat).await;
+    }
+    for chat in all_chats {
+        if !stale_chats.contains(&chat) {
+            app.sync_chat(chat, false).await;
         }
-        app.start(chat).await;
     }
     app.state.lock().await.save().await;
 

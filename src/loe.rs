@@ -42,9 +42,36 @@ impl Schedules {
     pub fn days(&self) -> impl Iterator<Item = &DaySchedule> {
         self.today.iter().chain(self.tomorrow.iter())
     }
-    /// Stable fingerprint of what LOE published.
-    pub fn fingerprint(&self) -> String {
-        self.days().map(|d| d.raw.as_str()).collect::<Vec<_>>().join("\n--\n")
+    /// Stable fingerprint of what LOE published for the given tracked groups
+    /// (or all groups if `groups` is empty), ignoring `as_of` timestamp-only edits.
+    pub fn fingerprint_for(&self, groups: &[String]) -> String {
+        let mut out = Vec::new();
+        for (tag, d) in [("T", &self.today), ("N", &self.tomorrow)] {
+            let Some(d) = d else {
+                out.push(format!("{tag}:none"));
+                continue;
+            };
+            let date = d.date.map(|x| x.to_string()).unwrap_or_default();
+            let mut parts = Vec::new();
+            if groups.is_empty() {
+                for (g, w) in &d.groups {
+                    let ws: Vec<String> = w.iter().map(|&(a, b)| format!("{a}-{b}")).collect();
+                    parts.push(format!("{g}:{}", ws.join(",")));
+                }
+            } else {
+                let unique: BTreeSet<&str> = groups.iter().map(String::as_str).collect();
+                for g in unique {
+                    let ws = d
+                        .groups
+                        .get(g)
+                        .map(|w| w.iter().map(|&(a, b)| format!("{a}-{b}")).collect::<Vec<_>>().join(","))
+                        .unwrap_or_else(|| "missing".into());
+                    parts.push(format!("{g}:{ws}"));
+                }
+            }
+            out.push(format!("{tag}:{date}:{}", parts.join("|")));
+        }
+        out.join("\n--\n")
     }
     pub fn as_of(&self) -> Option<&str> {
         self.days().map(|d| d.as_of.as_str()).filter(|s| !s.is_empty()).last()
