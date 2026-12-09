@@ -37,6 +37,18 @@ pub struct Chat {
 pub struct State {
     pub chats: HashMap<i64, Chat>,
     db: Option<Client>,
+    /// DATABASE_URL, kept to reconnect after Postgres restarts.
+    url: Option<String>,
+}
+
+async fn connect(url: &str) -> Result<Client, tokio_postgres::Error> {
+    let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            eprintln!("postgres connection error: {e}");
+        }
+    });
+    Ok(client)
 }
 
 fn path() -> PathBuf {
@@ -47,30 +59,25 @@ fn path() -> PathBuf {
 
 impl State {
     pub async fn load() -> State {
-        if let Ok(url) = std::env::var("DATABASE_URL") {
-            let trimmed = url.trim();
-            if !trimmed.is_empty() {
-                match tokio_postgres::connect(trimmed, tokio_postgres::NoTls).await {
-                    Ok((client, connection)) => {
-                        tokio::spawn(async move {
-                            if let Err(e) = connection.await {
-                                eprintln!("postgres connection error: {e}");
-                            }
-                        });
-                        if let Err(e) = Self::init_db(&client).await {
-                            eprintln!("failed to init postgres tables: {e}");
-                        }
-                        let mut state = Self::load_from_db(&client).await.unwrap_or_else(|e| {
-                            eprintln!("failed to load from postgres: {e}");
-                            State { chats: HashMap::new(), db: None }
-                        });
-                        state.migrate_json_if_needed(&client).await;
+        let url = std::env::var("DATABASE_URL").ok().map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+        if let Some(url) = url {
+            // After a power cut Postgres may still be starting (crash recovery): wait for it.
+            // Never fall back to json here, the chats live in the DB.
+            let mut wait = 2;
+            loop {
+                match Self::open_db(&url).await {
+                    Ok((client, mut state)) => {
+                        let mut client = client;
+                        state.migrate_json_if_needed(&mut client).await;
                         state.db = Some(client);
+                        state.url = Some(url);
                         println!("loaded state from postgres ({} chat(s))", state.chats.len());
                         return state;
                     }
                     Err(e) => {
-                        eprintln!("failed to connect to DATABASE_URL: {e}, falling back to json");
+                        eprintln!("postgres not ready: {e}, retry in {wait} s");
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                        wait = (wait * 2).min(30);
                     }
                 }
             }
@@ -87,7 +94,15 @@ impl State {
             })
             .unwrap_or_default();
         println!("loaded state from json ({} chat(s))", chats.len());
-        State { chats, db: None }
+        State { chats, db: None, url: None }
+    }
+
+    /// Connect, create tables, load. Any error = nothing loaded, so nothing can be overwritten.
+    async fn open_db(url: &str) -> Result<(Client, State), tokio_postgres::Error> {
+        let client = connect(url).await?;
+        Self::init_db(&client).await?;
+        let state = Self::load_from_db(&client).await?;
+        Ok((client, state))
     }
 
     async fn init_db(client: &Client) -> Result<(), tokio_postgres::Error> {
@@ -141,10 +156,10 @@ impl State {
                 chat.houses.push(house);
             }
         }
-        Ok(State { chats, db: None })
+        Ok(State { chats, db: None, url: None })
     }
 
-    async fn migrate_json_if_needed(&mut self, client: &Client) {
+    async fn migrate_json_if_needed(&mut self, client: &mut Client) {
         let p = path();
         if !p.exists() {
             return;
@@ -166,7 +181,7 @@ impl State {
                 }
             }
             if imported > 0 {
-                if let Err(e) = self.sync_all_to_db(client).await {
+                if let Err(e) = sync_all_to_db(client, &self.chats).await {
                     eprintln!("migration to db error: {e}");
                     return;
                 }
@@ -177,32 +192,40 @@ impl State {
         }
     }
 
-    pub async fn save(&self) {
-        if let Some(client) = &self.db {
-            if let Err(e) = self.sync_all_to_db(client).await {
-                eprintln!("error saving state to postgres: {e}");
-            }
-        } else {
+    pub async fn save(&mut self) {
+        let Some(url) = self.url.clone() else {
             #[derive(Serialize)]
             struct Wrapper<'a> { chats: &'a HashMap<i64, Chat> }
             if let Ok(s) = serde_json::to_string_pretty(&Wrapper { chats: &self.chats }) {
-                std::fs::write(path(), s).ok();
+                // tmp + rename: a power cut mid-write never leaves a half file.
+                let tmp = path().with_extension("json.tmp");
+                if std::fs::write(&tmp, s).is_ok() {
+                    std::fs::rename(&tmp, path()).ok();
+                }
             }
+            return;
+        };
+        // Postgres restarted while the bot ran: the old client is dead, open a new one.
+        if self.db.as_ref().is_none_or(|c| c.is_closed()) {
+            match connect(&url).await {
+                Ok(c) => self.db = Some(c),
+                Err(e) => return eprintln!("postgres reconnect: {e}, state kept in memory"),
+            }
+        }
+        let client = self.db.as_mut().expect("connected above");
+        if let Err(e) = sync_all_to_db(client, &self.chats).await {
+            eprintln!("error saving state to postgres: {e}");
         }
     }
+}
 
-    async fn sync_all_to_db(&self, client: &Client) -> Result<(), tokio_postgres::Error> {
-        // Delete chats no longer in memory
-        let existing_ids = client.query("SELECT chat_id FROM chats", &[]).await?;
-        for row in existing_ids {
-            let id: i64 = row.get(0);
-            if !self.chats.contains_key(&id) {
-                client.execute("DELETE FROM chats WHERE chat_id = $1", &[&id]).await?;
-            }
-        }
-
-        // Upsert all chats and their houses
-        for (&chat_id, chat) in &self.chats {
+/// Upsert every chat with its houses in one transaction: all or nothing.
+/// Chats are never deleted (the bot has no command that forgets a chat).
+async fn sync_all_to_db(client: &mut Client, chats: &HashMap<i64, Chat>) -> Result<(), tokio_postgres::Error> {
+    let tx = client.transaction().await?;
+    {
+        let client = &tx;
+        for (&chat_id, chat) in chats {
             client.execute(
                 "INSERT INTO chats (chat_id, card_msg, info_msg, info_dot, drawn, v, had_schedule, updated_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
@@ -226,6 +249,6 @@ impl State {
                 ).await?;
             }
         }
-        Ok(())
     }
+    tx.commit().await
 }
